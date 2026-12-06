@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from pkp_ticket_hunter.koleo.models import SAME_LINE_TOLERANCE, Connection, Seat
+from pkp_ticket_hunter.koleo.brands import brand_label
+from pkp_ticket_hunter.koleo.models import SAME_LINE_TOLERANCE, Connection, Seat, SeatMap, SeatState
 from pkp_ticket_hunter.watches import SeatingPreference
+
+logger = logging.getLogger(__name__)
 
 # A gap up to this many bench pitches still counts as the same bench; the aisle is roughly twice as wide.
 MAX_BENCH_GAP_RATIO = 1.5
+
+# ED250 Pendolino (EIP) bar carriages (car 3, and car 13 in double traction) permanently reserve
+# six 2nd-class seats for the conductor crew ("do dyspozycji drużyny konduktorskiej").
+# Koleo's /seats_availability endpoint reports them as ordinary FREE seats with no distinguishing flag,
+# while PKP Intercity rejects booking them at reservation time with HTTP 422.
+EIP_BRAND_LABEL = "EIP"
+ED250_BAR_CARRIAGE_NUMBERS: frozenset[str] = frozenset({"3", "13"})
+ED250_BAR_CARRIAGE_IMAGE_KEY = "IC-ED250c"
+ED250_CREW_SEAT_NUMBERS: frozenset[str] = frozenset({"14", "16", "21", "23", "25", "27"})
+# Structural fallback bounds when /train_composition is unavailable:
+# IC-ED250c has 18 seats numbered up to 37; standard replacement coaches have 54-80 seats
+# (and even small IC combo/1st-class coaches have 27+ seats numbered up to 56+).
+ED250_BAR_CARRIAGE_MAX_SEATS = 24
+ED250_BAR_CARRIAGE_MAX_SEAT_NR = 40
 
 Adjacency = Callable[[Seat, Seat], bool]
 
@@ -106,6 +124,68 @@ def _seats_from_largest_group(
 
 
 # ---------------------------------------------------------------------- public API
+
+
+def _is_ed250_bar_carriage(carriage_nr: str, carriage_seats: list[Seat], carriage_image_keys: dict[str, str]) -> bool:
+    if carriage_nr not in ED250_BAR_CARRIAGE_NUMBERS:
+        return False
+    image_key = carriage_image_keys.get(carriage_nr)
+    if image_key is not None:
+        return image_key == ED250_BAR_CARRIAGE_IMAGE_KEY
+    if len(carriage_seats) > ED250_BAR_CARRIAGE_MAX_SEATS:
+        return False
+    seat_numbers = {seat.seat_nr for seat in carriage_seats}
+    if not ED250_CREW_SEAT_NUMBERS.issubset(seat_numbers):
+        return False
+    return all(nr.isdigit() and int(nr) <= ED250_BAR_CARRIAGE_MAX_SEAT_NR for nr in seat_numbers)
+
+
+def filter_crew_seats(seat_map: SeatMap, *, brand_id: int, travel_class: int, train_nr: int | None = None) -> SeatMap:
+    """Exclude non-bookable ED250 conductor crew seats from a 2nd-class EIP seat map.
+
+    Run before both history recording and seat selection so Koleo's unbookable crew seats
+    neither mask sold-out trains nor create phantom release transitions.
+    """
+    if brand_label(brand_id) != EIP_BRAND_LABEL or travel_class != 2:
+        return seat_map
+
+    seats_by_carriage: dict[str, list[Seat]] = defaultdict(list)
+    for seat in seat_map.seats:
+        if seat.carriage_nr in ED250_BAR_CARRIAGE_NUMBERS:
+            seats_by_carriage[seat.carriage_nr].append(seat)
+
+    bar_carriages = {
+        carriage_nr
+        for carriage_nr, carriage_seats in seats_by_carriage.items()
+        if _is_ed250_bar_carriage(carriage_nr, carriage_seats, seat_map.carriage_image_keys)
+    }
+    if not bar_carriages:
+        return seat_map
+
+    kept: list[Seat] = []
+    filtered_free: list[Seat] = []
+    for seat in seat_map.seats:
+        is_crew_seat = (
+            seat.carriage_nr in bar_carriages and seat.seat_nr in ED250_CREW_SEAT_NUMBERS and seat.special_zone is None
+        )
+        if is_crew_seat:
+            if seat.state is SeatState.FREE:
+                filtered_free.append(seat)
+        else:
+            kept.append(seat)
+
+    if len(kept) == len(seat_map.seats):
+        return seat_map
+
+    if filtered_free:
+        train_prefix = f"Train {train_nr}: " if train_nr is not None else ""
+        logger.debug(
+            "%sfiltered %d non-bookable EIP crew seat(s) reported FREE (%s)",
+            train_prefix,
+            len(filtered_free),
+            describe_seats(filtered_free),
+        )
+    return replace(seat_map, seats=tuple(kept))
 
 
 def pick_seats(free_seats: list[Seat], passengers: int, preference: SeatingPreference) -> tuple[Seat, ...] | None:

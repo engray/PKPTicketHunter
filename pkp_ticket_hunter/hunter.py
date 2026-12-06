@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 
 from pkp_ticket_hunter import formatting
-from pkp_ticket_hunter.availability import ConnectionStatus, SeatOffer, pick_seats
+from pkp_ticket_hunter.availability import ConnectionStatus, SeatOffer, filter_crew_seats, pick_seats
 from pkp_ticket_hunter.config import Settings
 from pkp_ticket_hunter.history import detect_events, snapshot_key, take_snapshot
 from pkp_ticket_hunter.koleo.brands import requires_reservation, reservation_place_types
@@ -132,7 +132,13 @@ class Hunter:
         if not requires_reservation(leg.brand_id):
             return SeatOffer(train_nr=leg.train_nr, travel_class=None, free_seat_count=0, suggested_seats=())
         for travel_class, place_type_id in reservation_place_types(leg.brand_id, watch.travel_class):
-            seat_map = await self._koleo.get_seat_map(connection.id, leg.train_nr, place_type_id)
+            raw_seat_map = await self._koleo.get_seat_map(connection.id, leg.train_nr, place_type_id)
+            seat_map = filter_crew_seats(
+                raw_seat_map,
+                brand_id=leg.brand_id,
+                travel_class=travel_class,
+                train_nr=leg.train_nr,
+            )
             self._record_history(connection, leg, place_type_id, seat_map)
             free_seats = seat_map.free_seats(watch.special_zones)
             chosen = pick_seats(free_seats, watch.passengers, watch.seating)

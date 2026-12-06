@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import IntEnum, StrEnum
 from typing import Any
@@ -148,6 +148,7 @@ class SeatPosition:
 class CarriageLayout:
     carriage_type_id: int
     positions: dict[str, SeatPosition]
+    image_key: str | None = None
 
     @classmethod
     def from_api(cls, payload: dict[str, Any]) -> CarriageLayout:
@@ -161,6 +162,7 @@ class CarriageLayout:
         return cls(
             carriage_type_id=payload["id"],
             positions={nr: SeatPosition(x, y, bench_pitch) for nr, (x, y) in coordinates.items()},
+            image_key=payload.get("image_key"),
         )
 
 
@@ -206,6 +208,7 @@ class Seat:
 @dataclass(frozen=True)
 class SeatMap:
     seats: tuple[Seat, ...]
+    carriage_image_keys: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_api(cls, payload: dict[str, Any]) -> SeatMap:
@@ -226,14 +229,21 @@ class SeatMap:
         return cls(seats=seats)
 
     def with_layouts(self, layouts_by_carriage: dict[str, CarriageLayout]) -> SeatMap:
-        """Attach plan positions to the seats of carriages whose layout is known."""
+        """Attach plan positions and carriage image keys where the carriage layout is known."""
 
         def locate(seat: Seat) -> Seat:
             layout = layouts_by_carriage.get(seat.carriage_nr)
             position = layout.positions.get(seat.seat_nr) if layout else None
             return replace(seat, position=position) if position else seat
 
-        return replace(self, seats=tuple(locate(seat) for seat in self.seats))
+        image_keys = {
+            carriage_nr: layout.image_key for carriage_nr, layout in layouts_by_carriage.items() if layout.image_key
+        }
+        return replace(
+            self,
+            seats=tuple(locate(seat) for seat in self.seats),
+            carriage_image_keys={**self.carriage_image_keys, **image_keys},
+        )
 
     def free_seats(self, allowed_zones: frozenset[SpecialZone] = frozenset()) -> list[Seat]:
         """Free seats an ordinary passenger may book, plus special ones the passenger is entitled to."""

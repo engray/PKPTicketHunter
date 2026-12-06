@@ -1,5 +1,17 @@
-from pkp_ticket_hunter.availability import are_facing, are_side_by_side, describe_seats, pick_seats
-from pkp_ticket_hunter.koleo.models import CarriageLayout, Seat, SeatMap, SeatState, SpecialZone
+import logging
+
+import pytest
+
+from pkp_ticket_hunter.availability import (
+    ED250_BAR_CARRIAGE_IMAGE_KEY,
+    ED250_CREW_SEAT_NUMBERS,
+    are_facing,
+    are_side_by_side,
+    describe_seats,
+    filter_crew_seats,
+    pick_seats,
+)
+from pkp_ticket_hunter.koleo.models import CarriageLayout, Seat, SeatMap, SeatPlacement, SeatState, SpecialZone
 from pkp_ticket_hunter.watches import SeatingPreference
 
 
@@ -130,3 +142,121 @@ def test_describe_seats_shows_placement():
 
 def test_describe_seats_groups_by_carriage():
     assert describe_seats([seat("9", "12"), seat("8", "46"), seat("8", "45")]) == "wagon 8: 45, 46; wagon 9: 12"
+
+
+# ---------------------------------------------------------------------- ED250 crew seat filtering
+
+EIP_BRAND_ID = 29
+ED250_REGULAR_BAR_CAR_SEATS = ("22", "24", "26", "28", "31", "33", "35", "37")
+ED250_WHEELCHAIR_ZONES = {
+    "11": SpecialZone.WHEELCHAIR,
+    "12": SpecialZone.WHEELCHAIR_GUARDIAN,
+    "13": SpecialZone.WHEELCHAIR,
+    "18": SpecialZone.WHEELCHAIR_GUARDIAN,
+}
+
+
+def ed250_bar_car_seats(
+    carriage: str = "3",
+    *,
+    crew_state: SeatState = SeatState.FREE,
+    special_state: SeatState = SeatState.RESERVED,
+    free_regular: set[str] | None = None,
+) -> tuple[Seat, ...]:
+    """Build the 18-seat IC-ED250c bar carriage inventory."""
+    free_regular = free_regular or set()
+    seats: list[Seat] = []
+    for nr, zone in ED250_WHEELCHAIR_ZONES.items():
+        seats.append(Seat(carriage, nr, special_state, special_zone=zone))
+    for nr in sorted(ED250_CREW_SEAT_NUMBERS, key=int):
+        seats.append(Seat(carriage, nr, crew_state, placement=SeatPlacement.AISLE))
+    for nr in ED250_REGULAR_BAR_CAR_SEATS:
+        state = SeatState.FREE if nr in free_regular else SeatState.RESERVED
+        seats.append(Seat(carriage, nr, state))
+    return tuple(seats)
+
+
+def standard_passenger_car_seats(carriage: str, free_numbers: set[str], total: int = 64) -> tuple[Seat, ...]:
+    """Build a standard 60+ seat passenger carriage containing seat numbers 11..74+."""
+    numbers = [str(n) for n in range(11, 11 + total)]
+    return tuple(Seat(carriage, nr, SeatState.FREE if nr in free_numbers else SeatState.RESERVED) for nr in numbers)
+
+
+def test_eip_bar_car_crew_seats_filtered_to_unavailable(caplog: pytest.LogCaptureFixture):
+    seat_map = SeatMap(seats=ed250_bar_car_seats("3") + standard_passenger_car_seats("4", set()))
+    with caplog.at_level(logging.DEBUG, logger="pkp_ticket_hunter.availability"):
+        filtered = filter_crew_seats(seat_map, brand_id=EIP_BRAND_ID, travel_class=2, train_nr=5308)
+
+    assert filtered.free_seats() == []
+    assert any("Train 5308: filtered 6 non-bookable EIP crew seat(s)" in record.message for record in caplog.records)
+
+
+def test_eip_double_traction_car_13_crew_seats_filtered():
+    seat_map = SeatMap(
+        seats=(
+            ed250_bar_car_seats("3", crew_state=SeatState.RESERVED)
+            + ed250_bar_car_seats("13", crew_state=SeatState.FREE)
+        )
+    )
+    filtered = filter_crew_seats(seat_map, brand_id=EIP_BRAND_ID, travel_class=2, train_nr=5308)
+    assert filtered.free_seats() == []
+
+
+def test_eip_car_3_crew_seats_filtered_while_car_4_genuine_seat_preserved():
+    seat_map = SeatMap(
+        seats=ed250_bar_car_seats("3") + standard_passenger_car_seats("4", {"51"}),
+    )
+    filtered = filter_crew_seats(seat_map, brand_id=EIP_BRAND_ID, travel_class=2, train_nr=5308)
+    free = filtered.free_seats()
+    assert [(s.carriage_nr, s.seat_nr) for s in free] == [("4", "51")]
+
+
+def test_eip_car_3_regular_and_special_seats_remain_available():
+    seat_map = SeatMap(
+        seats=ed250_bar_car_seats("3", special_state=SeatState.FREE, free_regular={"22"}),
+    )
+    filtered = filter_crew_seats(seat_map, brand_id=EIP_BRAND_ID, travel_class=2, train_nr=5308)
+
+    assert [s.seat_nr for s in filtered.free_seats()] == ["22"]
+    special_allowed = frozenset({SpecialZone.WHEELCHAIR, SpecialZone.WHEELCHAIR_GUARDIAN})
+    assert sorted(s.seat_nr for s in filtered.free_seats(special_allowed)) == ["11", "12", "13", "18", "22"]
+
+
+@pytest.mark.parametrize("brand_id", [1, 2, 28])  # TLK, EIC, IC
+def test_non_eip_trains_are_not_filtered(brand_id: int):
+    seat_map = SeatMap(seats=ed250_bar_car_seats("3"))
+    filtered = filter_crew_seats(seat_map, brand_id=brand_id, travel_class=2)
+    assert {s.seat_nr for s in filtered.free_seats()} == ED250_CREW_SEAT_NUMBERS
+
+
+def test_eip_replacement_standard_car_3_not_filtered():
+    seat_map = SeatMap(seats=standard_passenger_car_seats("3", set(ED250_CREW_SEAT_NUMBERS), total=64))
+    filtered = filter_crew_seats(seat_map, brand_id=EIP_BRAND_ID, travel_class=2)
+    assert {s.seat_nr for s in filtered.free_seats()} == ED250_CREW_SEAT_NUMBERS
+
+
+def test_image_key_authoritatively_identifies_and_excludes_bar_carriage():
+    bar_layout = CarriageLayout.from_api({"id": 39, "image_key": ED250_BAR_CARRIAGE_IMAGE_KEY, "seats": []})
+    replacement_layout = CarriageLayout.from_api({"id": 38, "image_key": "IC-ED250b", "seats": []})
+
+    # Even with a minimal seat subset, IC-ED250c image_key identifies the bar carriage.
+    bar_map = SeatMap(seats=(seat("3", "14"), seat("3", "16"))).with_layouts({"3": bar_layout})
+    assert filter_crew_seats(bar_map, brand_id=EIP_BRAND_ID, travel_class=2).free_seats() == []
+
+    # A known non-bar image_key prevents filtering even if few seats are present.
+    replacement_map = SeatMap(seats=ed250_bar_car_seats("3")).with_layouts({"3": replacement_layout})
+    filtered_replacement = filter_crew_seats(replacement_map, brand_id=EIP_BRAND_ID, travel_class=2)
+    assert {s.seat_nr for s in filtered_replacement.free_seats()} == ED250_CREW_SEAT_NUMBERS
+
+
+def test_eip_first_class_and_blocked_crew_seats_behavior(caplog: pytest.LogCaptureFixture):
+    # 1st class is never filtered.
+    first_class_map = SeatMap(seats=ed250_bar_car_seats("3"))
+    assert len(filter_crew_seats(first_class_map, brand_id=EIP_BRAND_ID, travel_class=1).free_seats()) == 6
+
+    # Already-blocked crew seats are still excluded from SeatMap, without emitting a FREE debug log.
+    blocked_map = SeatMap(seats=ed250_bar_car_seats("3", crew_state=SeatState.BLOCKED))
+    with caplog.at_level(logging.DEBUG, logger="pkp_ticket_hunter.availability"):
+        filtered = filter_crew_seats(blocked_map, brand_id=EIP_BRAND_ID, travel_class=2, train_nr=5308)
+    assert not any(s.seat_nr in ED250_CREW_SEAT_NUMBERS for s in filtered.seats)
+    assert caplog.records == []
